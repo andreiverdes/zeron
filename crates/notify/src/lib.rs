@@ -376,11 +376,37 @@ mod macos {
         /// have no atomic type), forwarded to for every bundle but the main one.
         static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
+        /// The main bundle's answer, made once per id and never released:
+        /// a real bundle owns its identifier for the life of the process, and
+        /// AppKit relies on that — `-[NSMenu recordKeyboardShortcutEvent:…]`
+        /// keeps the first answer in a global without retaining it, so an
+        /// autoreleased string would be freed under it and the next menu
+        /// shortcut would message a dead object.
+        fn main_bundle_id() -> *mut Object {
+            static ANSWER: std::sync::Mutex<Option<(CString, usize)>> =
+                std::sync::Mutex::new(None);
+            let id = app_bundle_id();
+            let mut answer = ANSWER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached, string)) = answer.as_ref()
+                && *cached == id
+            {
+                return *string as *mut Object;
+            }
+            // +1 from alloc/init and never released. A replaced answer (the
+            // id set after the first call) is leaked, as AppKit may hold it.
+            let string: *mut Object = unsafe {
+                let string: *mut Object = msg_send![class!(NSString), alloc];
+                msg_send![string, initWithUTF8String: id.as_ptr()]
+            };
+            *answer = Some((id, string as usize));
+            string
+        }
+
         extern "C" fn bundle_identifier_override(this: &Object, sel: Sel) -> *mut Object {
             unsafe {
                 let main: *mut Object = msg_send![class!(NSBundle), mainBundle];
                 if std::ptr::eq(this, main) {
-                    return ns_string(&app_bundle_id());
+                    return main_bundle_id();
                 }
                 match ORIGINAL.load(Ordering::Relaxed) {
                     0 => std::ptr::null_mut(),
